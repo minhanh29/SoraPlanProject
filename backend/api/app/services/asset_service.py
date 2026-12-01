@@ -13,18 +13,20 @@ import mimetypes
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
 from ..config import get_settings
 from ..errors import AppException, ForbiddenException, NotFoundException
 from ..models.user import UserProfile
-from .asset_mapper import CATALOG_CATEGORIES, plan_boxes, refit_entry
-from .common import SERVER_TIMESTAMP, load_system_catalog, utcnow
+from .asset_mapper import CATALOG_CATEGORIES, plan_boxes, refit_entry, unresolved
+from .asset_matching import refine_mapping, release_group
+from .common import SERVER_TIMESTAMP, load_system_asset_metadata, load_system_catalog, load_system_descriptions, utcnow
 from .glb import glb_dims
 from .meshy_service import MeshyService
 from .storage_service import StorageService
+from .thumbnail import THUMB_CONTENT_TYPE, make_thumbnail
 
 logger = logging.getLogger("api.asset_service")
 
@@ -49,12 +51,15 @@ def system_asset_doc(item: dict, catalog_base_url: str) -> dict:
         "ownerUid": None,
         "isSystem": True,
         "name": item["name"],
+        "description": item.get("description", ""),
         "category": item["category"],
         "style": item.get("style"),
         "imagePath": item.get("imagePath"),
         "glbPath": item.get("glbPath"),
         "glbWebPath": item.get("glbWebPath"),
+        "thumbPath": item.get("thumbPath"),
         "imageUrl": url(item.get("imagePath")),
+        "thumbUrl": url(item.get("thumbPath")),
         "glbUrl": url(item.get("glbPath")),
         "glbWebUrl": url(item.get("glbWebPath")),
         "dims": item.get("dims"),
@@ -65,11 +70,13 @@ def system_asset_doc(item: dict, catalog_base_url: str) -> dict:
 
 
 class AssetService:
-    def __init__(self, db, storage_service: StorageService, meshy_service: Optional[MeshyService] = None):
+    def __init__(self, db, storage_service: StorageService, meshy_service: Optional[MeshyService] = None,
+                 match_assets: Optional[Callable] = None):
         self.db = db
         self.storage = storage_service
         self.meshy = meshy_service or MeshyService()
         self.settings = get_settings()
+        self.match_assets = match_assets
 
     # ------------------------------------------------------------------ reads
 
@@ -79,11 +86,22 @@ class AssetService:
     def get(self, asset_id: str) -> Optional[dict]:
         snap = self._ref(asset_id).get()
         if snap.exists:
-            return {"id": asset_id, **(snap.to_dict() or {})}
+            return self._with_description({"id": asset_id, **(snap.to_dict() or {})})
         for item in load_system_catalog():
             if item["id"] == asset_id:
                 return system_asset_doc(item, self.settings.catalog_base_url)
         return None
+
+    @staticmethod
+    def _with_description(asset: dict) -> dict:
+        # Existing seeded catalog docs gain the bundled description without overwriting admin edits.
+        metadata = load_system_asset_metadata().get(asset["id"], {}) if asset.get("isSystem") else {}
+        if not asset.get("cornerOrientation") and metadata.get("cornerOrientation"):
+            asset = {**asset, "cornerOrientation": metadata["cornerOrientation"]}
+        if asset.get("description") is None:
+            description = load_system_descriptions().get(asset["id"], "") if asset.get("isSystem") else ""
+            asset = {**asset, "description": description}
+        return asset
 
     def get_readable(self, asset_id: str, uid: str) -> dict:
         a = self.get(asset_id)
@@ -94,13 +112,13 @@ class AssetService:
     def system_assets(self) -> List[dict]:
         docs = [{"id": s.id, **(s.to_dict() or {})} for s in self.db.collection("assets").where("isSystem", "==", True).stream()]
         if docs:
-            return docs
+            return [self._with_description(a) for a in docs]
         # Firestore not seeded yet (scripts/migrate_assets.py): use the bundled catalog
         return [system_asset_doc(i, self.settings.catalog_base_url) for i in load_system_catalog()]
 
     def user_assets(self, uid: str) -> List[dict]:
         docs = [{"id": s.id, **(s.to_dict() or {})} for s in self.db.collection("assets").where("ownerUid", "==", uid).stream()]
-        return [d for d in docs if not d.get("isSystem")]
+        return [self._with_description(d) for d in docs if not d.get("isSystem")]
 
     def placeable_assets(self, uid: str) -> List[dict]:
         return self.system_assets() + self.user_assets(uid)
@@ -123,6 +141,7 @@ class AssetService:
         expires = utcnow() + datetime.timedelta(seconds=SIGNED_URL_TTL)
         return {
             "imageUrl": self._sign(a.get("imagePath")),
+            "thumbUrl": self._sign(a.get("thumbPath")),
             "glbUrl": self._sign(a.get("glbPath")),
             "glbWebUrl": None,
             "urlsExpireAt": expires.isoformat(),
@@ -181,6 +200,7 @@ class AssetService:
         style: Optional[str] = None,
         project_id: Optional[str] = None,
         component_id: Optional[str] = None,
+        description: str = "",
     ) -> dict:
         if self._ref(asset_id).get().exists:
             raise AppException(status_code=409, code="ASSET_EXISTS", detail="This upload was already confirmed")
@@ -194,6 +214,9 @@ class AssetService:
             proj = self.db.collection("projects").document(project_id).get()
             if not proj.exists or (proj.to_dict() or {}).get("ownerUid") != uid:
                 raise ForbiddenException(detail="You do not have access to this project", code="PROJECT_ACCESS_DENIED")
+            if ((proj.to_dict() or {}).get("mapping", {}).get(component_id) or {}).get("includedIn"):
+                raise AppException(status_code=409, code="COMPONENT_INCLUDED",
+                                   detail="This part is already included in a complete asset. Change the complete asset first.")
             links.append({"projectId": project_id, "componentId": component_id})
 
         doc = {
@@ -201,9 +224,11 @@ class AssetService:
             "ownerUid": uid,
             "isSystem": False,
             "name": name.strip(),
+            "description": description.strip(),
             "category": category,
             "style": style if style in STYLES else None,
             "imagePath": source,
+            "thumbPath": None,
             "glbPath": None,
             "glbWebPath": None,
             "dims": None,
@@ -226,11 +251,17 @@ class AssetService:
         return {**doc, **(self.get(asset_id) or {})}
 
     def _start_generation(self, asset_id: str, source_path: str) -> None:
+        try:
+            data = self.storage.download_bytes(source_path)
+        except Exception as e:
+            logger.warning("Could not read the photo of %s: %s", asset_id, e)
+            self._ref(asset_id).update({"status": "failed", "error": "Could not read the photo", "updatedAt": SERVER_TIMESTAMP})
+            return
+        self._store_thumbnail(asset_id, source_path, data)
         if not self.meshy.is_configured:
             self._ref(asset_id).update({"status": "failed", "error": "3D generation is not configured", "updatedAt": SERVER_TIMESTAMP})
             return
         try:
-            data = self.storage.download_bytes(source_path)
             ext = os.path.splitext(source_path)[1].lstrip(".").replace("jpg", "jpeg")
             data_uri = f"data:image/{ext};base64,{base64.b64encode(data).decode()}"
             task_id = self.meshy.create_image_to_3d_task(image_url=data_uri)
@@ -240,6 +271,16 @@ class AssetService:
             return
         self._ref(asset_id).update({"status": "generating_3d", "progress": 1, "meshyTaskId": task_id, "updatedAt": SERVER_TIMESTAMP})
         self.enqueue_poll(asset_id, attempt=0)
+
+    def _store_thumbnail(self, asset_id: str, source_path: str, data: bytes) -> None:
+        """Best effort: cards fall back to the full photo when there is no thumbnail."""
+        path = f"{os.path.dirname(source_path)}/thumb.webp"
+        try:
+            self.storage.upload_bytes(make_thumbnail(data), path, THUMB_CONTENT_TYPE)
+        except Exception as e:
+            logger.warning("Thumbnail failed for %s: %s", asset_id, e)
+            return
+        self._ref(asset_id).update({"thumbPath": path, "thumbUrl": self._sign(path), "updatedAt": SERVER_TIMESTAMP})
 
     # ------------------------------------------------------------------ polling
 
@@ -330,13 +371,18 @@ class AssetService:
         ref = self.db.collection("projects").document(project_id)
         project = ref.get().to_dict() or {}
         mapping = dict(project.get("mapping") or {})
+        if component_id in mapping:
+            release_group(mapping, component_id)
         entry = dict(mapping.get(component_id) or {"label": component_id, "dimsSource": "auto", "skipped": False})
-        entry.update({"assetId": asset_id, "category": entry.get("category") or category, "skipped": False})
+        entry.update({"assetId": asset_id, "category": category, "skipped": False, "dimsSource": "auto"})
         entry.setdefault("dims", None)
         entry.setdefault("autoDims", None)
         entry.setdefault("rotationOffset", 0.0)
         mapping[component_id] = entry
-        missing = [m for m in project.get("missing") or [] if m.get("componentId") != component_id]
+        if project.get("floorPlan"):
+            mapping = refine_mapping(project["floorPlan"], project.get("style"), self.placeable_assets(project["ownerUid"]), mapping, self.match_assets,
+                                     project.get("ownerUid"), required_component_id=component_id)
+        missing = unresolved(mapping)
         ref.update({"mapping": mapping, "missing": missing, "updatedAt": SERVER_TIMESTAMP})
 
     def _refit_linked(self, project_id: str, component_id: str, asset: dict) -> None:
@@ -360,6 +406,7 @@ class AssetService:
             ops: List[dict] = [{"op": "item.resize", "id": item["id"], "dims": entry["dims"]}]
             box = next((b for b in plan_boxes(project["floorPlan"]) if b["id"] == component_id), None)
             if box:
+                box = {**box, **(entry.get("placementBox") or {})}
                 target = -math.radians(float(box.get("rotation") or 0)) + float(entry.get("rotationOffset") or 0)
                 if abs(target - float(item.get("rotationY") or 0)) > 1e-6:
                     ops.append({"op": "item.rotate", "id": item["id"], "rotationY": target})
@@ -381,6 +428,8 @@ class AssetService:
         stale_catalog: List[str] = []
         if patch.get("name"):
             fields["name"] = patch["name"].strip()
+        if patch.get("description") is not None:
+            fields["description"] = patch["description"].strip()
         if patch.get("category"):
             if patch["category"] not in CATALOG_CATEGORIES:
                 raise AppException(status_code=400, code="INVALID_CATEGORY", detail="Unknown category")
@@ -405,10 +454,10 @@ class AssetService:
                 if a.get("status") != "ready" or not a.get("glbPath"):
                     raise AppException(status_code=409, code="ASSET_NOT_READY", detail="Only ready assets can be promoted")
                 fields.update(self._publish_to_catalog(a, style))
-                stale_private = [p for p in (a.get("glbPath"), a.get("imagePath")) if p]
+                stale_private = [p for p in (a.get("glbPath"), a.get("imagePath"), a.get("thumbPath")) if p]
             elif not promote and a.get("isSystem") and a.get("ownerUid") and _in_catalog(a):
                 fields.update(self._unpublish_from_catalog(a))
-                stale_catalog = [p for p in (a.get("glbPath"), a.get("imagePath")) if p]
+                stale_catalog = [p for p in (a.get("glbPath"), a.get("imagePath"), a.get("thumbPath")) if p]
             fields["isSystem"] = promote
         if not fields:
             return a
@@ -431,6 +480,10 @@ class AssetService:
         if a.get("imagePath"):
             out["imageUrl"] = self.storage.copy_to_catalog(a["imagePath"], f"{base}{ext}", image_ctype)
             out["imagePath"] = f"{base}{ext}"
+        if a.get("thumbPath"):
+            thumb = f"assets-web/{style}/user_{a['id']}_thumb.webp"
+            out["thumbUrl"] = self.storage.copy_to_catalog(a["thumbPath"], thumb, THUMB_CONTENT_TYPE)
+            out["thumbPath"] = thumb
         return out
 
     def _unpublish_from_catalog(self, a: dict) -> Dict[str, Any]:
@@ -442,6 +495,9 @@ class AssetService:
             ext = os.path.splitext(a["imagePath"])[1] or ".png"
             out["imagePath"] = f"{base}/source{ext}"
             self.storage.copy_from_catalog(a["imagePath"], out["imagePath"], mimetypes.guess_type(f"x{ext}")[0] or "image/png")
+        if a.get("thumbPath"):
+            out["thumbPath"] = f"{base}/thumb.webp"
+            self.storage.copy_from_catalog(a["thumbPath"], out["thumbPath"], THUMB_CONTENT_TYPE)
         out.update(self._url_fields({**a, **out}))
         return out
 
@@ -456,7 +512,7 @@ class AssetService:
         if a.get("ownerUid"):
             self.storage.delete_prefix(f"{a['ownerUid']}/assets/{asset_id}/")
             if _in_catalog(a):
-                for p in (a.get("glbPath"), a.get("imagePath")):
+                for p in (a.get("glbPath"), a.get("imagePath"), a.get("thumbPath")):
                     if p:
                         self.storage.delete_catalog_blob(p)
         self._ref(asset_id).delete()

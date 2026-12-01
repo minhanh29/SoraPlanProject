@@ -180,6 +180,12 @@ class FakeStorage:
             del self.blobs[k]
         return len(keys)
 
+    def copy_prefix(self, src_prefix: str, dst_prefix: str) -> int:
+        keys = [k for k in self.blobs if k.startswith(src_prefix)]
+        for k in keys:
+            self.blobs[dst_prefix + k[len(src_prefix):]] = self.blobs[k]
+        return len(keys)
+
     def copy_to_catalog(self, blob_path: str, catalog_path: str, content_type: str) -> str:
         self.catalog[catalog_path] = self.blobs[blob_path]
         return f"https://storage.googleapis.com/soraplan-catalog/{catalog_path}"
@@ -226,6 +232,10 @@ class FakeGemini:
 
     def classify_labels(self, items, categories):
         return {i["id"]: self.labels.get(i["label"]) for i in items}
+
+    def match_assets(self, plan, assets):
+        self.asset_match_calls = getattr(self, "asset_match_calls", []) + [{"plan": plan, "assets": assets}]
+        return getattr(self, "asset_matches", [])
 
     def direct_tour(self, system, parts, temperature=0.3):
         """Tour director: returns `self.tour_reply` (JSON text) or raises `self.tour_error`."""
