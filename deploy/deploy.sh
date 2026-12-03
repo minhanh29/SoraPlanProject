@@ -39,7 +39,7 @@ EOF
     --memory=1Gi --cpu=1 \
     --timeout=600 \
     --concurrency=4 \
-    --min-instances=0 --max-instances=3
+    --min-instances=1 --max-instances=3
 
   # Only the API (direct fallback) and Cloud Tasks (OIDC) may invoke the worker
   for sa in "$API_SA" "$TASKS_SA"; do
@@ -83,7 +83,7 @@ EOF
     --set-secrets="FIREBASE_WEB_API_KEY=${SECRET_FIREBASE_WEB_API_KEY}:latest,MESHY_API_KEY=${SECRET_MESHY_API_KEY}:latest" \
     --memory=1Gi --cpu=1 \
     --timeout=300 \
-    --min-instances=0 --max-instances=5
+    --min-instances=1 --max-instances=5
 
   if [ -z "$api_url" ]; then
     api_url="$(service_url "$API_SERVICE")"
