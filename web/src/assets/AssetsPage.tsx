@@ -51,11 +51,9 @@ export default function AssetsPage({ tab }: { tab: "system" | "mine" }) {
               {tab === "system" ? "Curated 3D furniture used to furnish your homes." : "Furniture you turned into 3D from your own photos."}
             </p>
           </div>
-          {tab === "mine" && (
-            <button className="btn btn--primary" onClick={() => setUploadOpen(true)}>
-              <Icon name="upload" size={16} /> Upload
-            </button>
-          )}
+          <button className="btn btn--primary" onClick={() => setUploadOpen(true)}>
+            <Icon name="upload" size={16} /> Upload
+          </button>
         </header>
 
         <nav className="assets-tabs" aria-label="Asset libraries">
